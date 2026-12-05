@@ -25,6 +25,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.voice_states = True
 intents.guilds = True
+intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # --- DJ PAIMON PLAYLIST - YOUR 7 REAL SONGS! ---
