@@ -1,26 +1,34 @@
 import os
-import discord
 import asyncio
+import random
+import discord
 import yt_dlp
 from discord.ext import commands
 from flask import Flask
 from threading import Thread
 
+# --- Keep Alive for Render ---
 app = Flask(__name__)
+
 @app.route('/')
 def home():
     return "DJ Paimon is alive!"
+
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     app.run(host='0.0.0.0', port=port)
+
 Thread(target=run_web, daemon=True).start()
 
+# --- Bot Setup ---
 intents = discord.Intents.default()
 intents.message_content = True
 intents.voice_states = True
-bot = commands.Bot(command_prefix='!', intents=intents)
+intents.guilds = True
+bot = commands.Bot(command_prefix="!", intents=intents)
 
-PLAYLIST = [
+# --- DJ PAIMON PLAYLIST - YOUR 7 REAL SONGS! ---
+DJ_PAIMON_PLAYLIST = [
     "https://youtu.be/rjhhz1FuGyU?si=OWPW6wkSW-0phMmf",
     "https://youtu.be/bStTwLneQWY?si=mhUpcpS1s5F9yRCt",
     "https://youtu.be/0ZNqBF3M7-8?si=M0byDKiUy0M4Tv6o",
@@ -30,65 +38,159 @@ PLAYLIST = [
     "https://youtu.be/XeTve0yJKrM?si=FByd00z-GvDYrsWM",
 ]
 
-SONG_NAMES = ["Song 1", "Song 2", "Song 3", "Song 4", "Song 5", "Song 6", "Song 7"]
-current_index = 0
-is_playing_playlist = False
+# --- YTDLP + FFmpeg ---
+ytdl_format_options = {
+    'format': 'bestaudio/best',
+    'restrictfilenames': True,
+    'noplaylist': True,
+    'nocheckcertificate': True,
+    'ignoreerrors': False,
+    'quiet': True,
+    'no_warnings': True,
+    'default_search': 'ytsearch',
+    'source_address': '0.0.0.0',
+}
+ffmpeg_options = {
+    'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
+    'options': '-vn',
+}
+ytdl = yt_dlp.YoutubeDL(ytdl_format_options)
 
-YTDL_OPTS = {'format': 'bestaudio/best', 'noplaylist': True, 'quiet': True, 'no_warnings': True, 'default_search': 'auto', 'source_address': '0.0.0.0'}
-FFMPEG_OPTS = {'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5', 'options': '-vn'}
+class YTDLSource(discord.PCMVolumeTransformer):
+    def __init__(self, source, *, data, volume=0.5):
+        super().__init__(source, volume)
+        self.data = data
+        self.title = data.get('title')
+        self.url = data.get('url')
+        self.thumbnail = data.get('thumbnail')
+
+    @classmethod
+    async def from_url(cls, url, *, loop=None, stream=True):
+        loop = loop or asyncio.get_running_loop()
+        data = await loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=not stream))
+        if 'entries' in data:
+            data = data['entries'][0]
+        filename = data['url'] if stream else ytdl.prepare_filename(data)
+        return cls(discord.FFmpegPCMAudio(filename, **ffmpeg_options), data=data)
+
+# --- State ---
+queues = {}
+currents = {}
+loops = {}
+volumes = {}
+is_playing_playlist = False
+current_index = 0
+
+def get_queue(gid):
+    if gid not in queues:
+        queues[gid] = []
+    return queues[gid]
+
+async def play_next(ctx):
+    global is_playing_playlist, current_index
+    gid = ctx.guild.id
+    queue = get_queue(gid)
+    loop = asyncio.get_running_loop()
+    if ctx.voice_client is None:
+        return
+
+    if loops.get(gid, False) and currents.get(gid):
+        queue.insert(0, currents[gid]['url'])
+
+    if is_playing_playlist:
+        if current_index < len(DJ_PAIMON_PLAYLIST):
+            song = DJ_PAIMON_PLAYLIST[current_index]
+            current_index += 1
+            try:
+                player = await YTDLSource.from_url(song, stream=True)
+                player.volume = volumes.get(gid, 0.5)
+                currents[gid] = {'title': player.title, 'url': song, 'thumbnail': player.thumbnail}
+                ctx.voice_client.play(player, after=lambda e, loop=loop: asyncio.run_coroutine_threadsafe(play_next(ctx), loop))
+                await ctx.send(f"🎵 DJ Paimon playing ({current_index}/7): **{player.title}**")
+                return
+            except Exception as e:
+                await ctx.send(f"Couldn't play that one: {e}")
+                await play_next(ctx)
+                return
+        else:
+            is_playing_playlist = False
+            await ctx.send("DJ Paimon playlist finished! ❤️")
+
+    if len(queue) == 0:
+        currents[gid] = None
+        await ctx.send("Queue finished! Paimon snack break~ 🍕")
+        return
+
+    url = queue.pop(0)
+    try:
+        player = await YTDLSource.from_url(url, stream=True)
+        player.volume = volumes.get(gid, 0.5)
+        currents[gid] = {'title': player.title, 'url': url, 'thumbnail': player.thumbnail}
+        ctx.voice_client.play(player, after=lambda e, loop=loop: asyncio.run_coroutine_threadsafe(play_next(ctx), loop))
+        await ctx.send(f"🎵 Now playing: **{player.title}**")
+    except Exception as e:
+        await ctx.send(f"Oops: {e}")
+        await play_next(ctx)
 
 @bot.event
 async def on_ready():
-    print(f"DJ Paimon online as {bot.user}")
-    try:
-        synced = await bot.tree.sync()
-        print(f"Synced {len(synced)} commands")
-    except Exception as e:
-        print(f"Sync failed: {e}")
-
-async def play_next(ctx):
-    global current_index, is_playing_playlist
-    if not is_playing_playlist:
-        return
-    vc = ctx.voice_client
-    if not vc:
-        return
-    url = PLAYLIST[current_index]
-    name = SONG_NAMES[current_index]
-    with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-        info = ydl.extract_info(url, download=False)
-        audio_url = info['url']
-    source = discord.FFmpegPCMAudio(audio_url, **FFMPEG_OPTS)
-    def after_play(error):
-        global current_index
-        if error:
-            print(f"Play error: {error}")
-        current_index = (current_index + 1) % len(PLAYLIST)
-        asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop)
-    vc.play(source, after=after_play)
-    await ctx.send(f"Now playing: {name} ({current_index + 1}/7)")
+    print(f"Logged in as {bot.user}")
+    await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.listening, name="!play | !paimon"))
 
 @bot.command(name="join")
 async def join_cmd(ctx):
-    if ctx.author.voice:
-        await ctx.author.voice.channel.connect()
-        await ctx.send("DJ Paimon joined the VC!")
-    else:
+    if not ctx.author.voice:
         await ctx.send("Join a VC first!")
+        return
+    channel = ctx.author.voice.channel
+    if ctx.voice_client:
+        await ctx.voice_client.move_to(channel)
+    else:
+        await channel.connect()
+    await ctx.send("DJ Paimon joined! 🎶")
 
 @bot.command(name="play")
-async def play_cmd(ctx):
+async def play_cmd(ctx, *, search=None):
     global is_playing_playlist, current_index
+    loop = asyncio.get_running_loop()
     if not ctx.voice_client:
         if ctx.author.voice:
             await ctx.author.voice.channel.connect()
         else:
             await ctx.send("Join a VC first!")
             return
-    is_playing_playlist = True
-    current_index = 0
-    await ctx.send("Starting your 7-song playlist!")
-    await play_next(ctx)
+
+    if search is None or search.lower() in ["paimon", "djpaimon", "dj paimon", "playlist"]:
+        # FIXED: Stop current song first so it doesn't crash with "Already playing"
+        if ctx.voice_client.is_playing():
+            ctx.voice_client.stop()
+        is_playing_playlist = True
+        current_index = 0
+        await ctx.send("Starting your DJ Paimon playlist! ❤️")
+        await play_next(ctx)
+        return
+
+    is_playing_playlist = False
+
+    queue = get_queue(ctx.guild.id)
+    if ctx.voice_client.is_playing() or ctx.voice_client.is_paused():
+        queue.append(search)
+        await ctx.send(f"Added to queue: **{search}**")
+        return
+
+    await ctx.send(f"🔍 Searching: **{search}**...")
+    try:
+        player = await YTDLSource.from_url(search, stream=True)
+        player.volume = volumes.get(ctx.guild.id, 0.5)
+        currents[ctx.guild.id] = {'title': player.title, 'url': search, 'thumbnail': player.thumbnail}
+        ctx.voice_client.play(player, after=lambda e, loop=loop: asyncio.run_coroutine_threadsafe(play_next(ctx), loop))
+        await ctx.send(f"🎵 Now playing: **{player.title}**")
+    except Exception as e:
+        await ctx.send(f"Couldn't find it: {e}")
+
+@bot.command(name="paimon", aliases=["djpaimon", "playlist", "dj"])
+async def paimon_cmd(ctx):
+    await play_cmd.callback(ctx, search="paimon")
 
 @bot.command(name="skip")
 async def skip_cmd(ctx):
@@ -103,83 +205,89 @@ async def skip_cmd(ctx):
 async def stop_cmd(ctx):
     global is_playing_playlist
     is_playing_playlist = False
-    vc = ctx.voice_client
-    if vc and vc.is_playing():
-        vc.stop()
-        await ctx.send("Stopped!")
+    get_queue(ctx.guild.id).clear()
+    loops[ctx.guild.id] = False
+    currents[ctx.guild.id] = None
+    if ctx.voice_client:
+        await ctx.voice_client.disconnect()
+        await ctx.send("DJ Paimon left! Bye~ 👋")
+    else:
+        await ctx.send("Not in voice!")
 
 @bot.command(name="leave")
 async def leave_cmd(ctx):
-    global is_playing_playlist
-    is_playing_playlist = False
-    if ctx.voice_client:
-        await ctx.voice_client.disconnect()
-        await ctx.send("Bye bye! DJ Paimon out!")
+    await stop_cmd.callback(ctx)
 
-@bot.command(name="playlist")
-async def playlist_cmd(ctx):
-    msg = "DJ Paimon Playlist:\n"
-    for i, name in enumerate(SONG_NAMES):
-        msg += f"{i+1}. {name}\n"
-    await ctx.send(msg)
+@bot.command(name="pause")
+async def pause_cmd(ctx):
+    if ctx.voice_client and ctx.voice_client.is_playing():
+        ctx.voice_client.pause()
+        await ctx.send("⏸️ Paused!")
 
-@bot.tree.command(name="join", description="DJ Paimon joins your VC")
-async def join_slash(interaction: discord.Interaction):
-    if interaction.user.voice:
-        await interaction.user.voice.channel.connect()
-        await interaction.response.send_message("DJ Paimon joined the VC!")
+@bot.command(name="resume")
+async def resume_cmd(ctx):
+    if ctx.voice_client and ctx.voice_client.is_paused():
+        ctx.voice_client.resume()
+        await ctx.send("▶️ Resumed!")
+
+@bot.command(name="queue")
+async def queue_cmd(ctx):
+    queue = get_queue(ctx.guild.id)
+    current = currents.get(ctx.guild.id)
+    text = ""
+    if current:
+        text += f"**Now Playing:** {current['title']}\n\n"
+    if len(queue) == 0:
+        text += "Queue is empty!"
     else:
-        await interaction.response.send_message("Join a VC first!")
+        text += "**Up Next:**\n"
+        for i, song in enumerate(queue, 1):
+            text += f"{i}. {song}\n"
+    await ctx.send(text)
 
-@bot.tree.command(name="play", description="Play your 7-song playlist")
-async def play_slash(interaction: discord.Interaction):
-    global is_playing_playlist, current_index
-    await interaction.response.defer()
-    if not interaction.guild.voice_client:
-        if interaction.user.voice:
-            await interaction.user.voice.channel.connect()
-        else:
-            await interaction.followup.send("Join a VC first!")
-            return
-    is_playing_playlist = True
-    current_index = 0
-    await interaction.followup.send("Starting your 7-song playlist!")
-    class FakeCtx:
-        voice_client = interaction.guild.voice_client
-        async def send(self, m): await interaction.followup.send(m)
-    await play_next(FakeCtx())
+@bot.command(name="nowplaying", aliases=["np"])
+async def np_cmd(ctx):
+    current = currents.get(ctx.guild.id)
+    if not current:
+        await ctx.send("Nothing playing!")
+        return
+    await ctx.send(f"🎵 Now Playing: **{current['title']}** | Loop: {'ON' if loops.get(ctx.guild.id) else 'OFF'} | Vol: {int(volumes.get(ctx.guild.id, 0.5)*100)}%")
 
-@bot.tree.command(name="skip", description="Skip to next song")
-async def skip_slash(interaction: discord.Interaction):
-    vc = interaction.guild.voice_client
-    if vc and vc.is_playing():
-        vc.stop()
-        await interaction.response.send_message("Skipped!")
-    else:
-        await interaction.response.send_message("Nothing playing!")
+@bot.command(name="loop")
+async def loop_cmd(ctx):
+    gid = ctx.guild.id
+    loops[gid] = not loops.get(gid, False)
+    await ctx.send(f"🔁 Loop {'ON' if loops[gid] else 'OFF'}")
 
-@bot.tree.command(name="stop", description="Stop music")
-async def stop_slash(interaction: discord.Interaction):
-    global is_playing_playlist
-    is_playing_playlist = False
-    vc = interaction.guild.voice_client
-    if vc and vc.is_playing():
-        vc.stop()
-    await interaction.response.send_message("Stopped!")
+@bot.command(name="volume", aliases=["vol"])
+async def volume_cmd(ctx, vol: int = None):
+    if vol is None:
+        await ctx.send(f"Volume: {int(volumes.get(ctx.guild.id, 0.5)*100)}%")
+        return
+    if vol < 0 or vol > 100:
+        await ctx.send("0-100 only!")
+        return
+    volumes[ctx.guild.id] = vol / 100
+    if ctx.voice_client and ctx.voice_client.source:
+        ctx.voice_client.source.volume = vol / 100
+    await ctx.send(f"🔊 Volume: {vol}%")
 
-@bot.tree.command(name="leave", description="DJ Paimon leaves VC")
-async def leave_slash(interaction: discord.Interaction):
-    global is_playing_playlist
-    is_playing_playlist = False
-    if interaction.guild.voice_client:
-        await interaction.guild.voice_client.disconnect()
-    await interaction.response.send_message("Bye bye! DJ Paimon out!")
+@bot.command(name="shuffle")
+async def shuffle_cmd(ctx):
+    queue = get_queue(ctx.guild.id)
+    if len(queue) < 2:
+        await ctx.send("Need 2+ songs!")
+        return
+    random.shuffle(queue)
+    await ctx.send("🔀 Shuffled!")
 
-@bot.tree.command(name="playlist", description="Show the 7 songs")
-async def playlist_slash(interaction: discord.Interaction):
-    msg = "DJ Paimon Playlist:\n"
-    for i, name in enumerate(SONG_NAMES):
-        msg += f"{i+1}. {name}\n"
-    await interaction.response.send_message(msg)
+@bot.command(name="clear")
+async def clear_cmd(ctx):
+    get_queue(ctx.guild.id).clear()
+    await ctx.send("🧹 Cleared!")
+
+@bot.command(name="hello")
+async def hello_cmd(ctx):
+    await ctx.send("Hi hi! Use `!play <song>` or `!paimon` for your DJ Paimon playlist!")
 
 bot.run(os.environ.get("DISCORD_TOKEN"))
