@@ -140,8 +140,8 @@ async def on_ready():
 
 @bot.command(name="join")
 async def join_cmd(ctx):
-    member = await ctx.guild.fetch_member(ctx.author.id)
-    if not member.voice:
+    member = ctx.author
+    if not member.voice or not member.voice.channel:
         await ctx.send("Join a VC first!")
         return
     channel = member.voice.channel
